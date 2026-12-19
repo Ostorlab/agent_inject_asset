@@ -1,10 +1,12 @@
 """Unittests for inject asset agent."""
 
+import logging
 import pathlib
 import unittest.mock
 
 import pyfakefs.fake_filesystem
 import pytest
+import pytest_mock
 from ostorlab.agent import definitions as agent_definitions
 from ostorlab.agent.message import message, serializer
 from ostorlab.runtimes import definitions as runtime_definitions
@@ -146,7 +148,7 @@ def testInjectAssetAgent_whenLegacyAssetInjection_rawAssetIsInjected(
     )
 
     test_agent = agent_module.AgentInjectAsset(definition, settings)
-    test_agent.run()
+    test_agent.start()
     assert len(agent_mock) == 1
     assert agent_mock[0].selector == "v3.asset.file.android.apk"
     assert agent_mock[0].raw == APK_MESSAGE_RAW
@@ -566,4 +568,194 @@ def testInjectAssetAgent_whenRepositoryArchiveHasNeitherContentNorUrl_archiveAss
 
     test_agent.start()
 
+    assert len(agent_mock) == 0
+
+
+def _risk_message_raw(rating: str) -> bytes:
+    """Return a raw risk message with the given rating."""
+    return message.Message.from_data(
+        selector="v3.report.risk",
+        data={
+            "description": "Broken function level authorization",
+            "rating": rating,
+            "link": {"url": "https://example.com", "method": "GET"},
+        },
+    ).raw
+
+
+# Built at import time: once the `fs` fixture is active, the serializer cannot find the proto files.
+RISK_MESSAGES_RAW: dict[str, bytes] = {
+    rating: _risk_message_raw(rating)
+    for rating in [
+        "CRITICAL",
+        "Critical",
+        "HIGH",
+        "High",
+        "MEDIUM",
+        "LOW",
+        "low",
+        "INFO",
+        "POTENTIALLY",
+        "HARDENING",
+        "",
+        "NOT_A_RATING",
+    ]
+}
+
+
+def _start_agent_with_asset(
+    fs: pyfakefs.fake_filesystem.FakeFilesystem,
+    monkeypatch: pytest.MonkeyPatch,
+    mocker: pytest_mock.MockerFixture,
+    selector: str,
+    raw: bytes,
+) -> unittest.mock.MagicMock:
+    """Inject a single asset and return the spy on the agent `emit_raw`."""
+    fs.add_real_directory("/home/")
+    fs.add_real_directory("/opt/")
+    _add_real_ostorlab_message_protos(fs, monkeypatch)
+    fs.create_file(file_path="/asset/asset.binproto_1", contents=raw)
+    fs.create_file(file_path="/asset/selector.txt_1", contents=selector)
+    definition = agent_definitions.AgentDefinition(
+        name="start_test_agent", out_selectors=[selector]
+    )
+    settings = runtime_definitions.AgentSettings(
+        key="agent/ostorlab/agent_inject_asset"
+    )
+    test_agent = agent_module.AgentInjectAsset(definition, settings)
+    emit_raw_spy = mocker.spy(test_agent, "emit_raw")
+    test_agent.start()
+    return emit_raw_spy
+
+
+@pytest.mark.parametrize(
+    "rating, expected_priority",
+    [
+        ("CRITICAL", 4),
+        ("Critical", 4),
+        ("HIGH", 3),
+        ("High", 3),
+        ("MEDIUM", 2),
+        ("LOW", 1),
+        ("low", 1),
+    ],
+)
+def testInjectAssetAgent_whenRiskAssetHasKnownRating_riskIsInjectedWithRatingPriority(
+    agent_mock: list[message.Message],
+    fs: pyfakefs.fake_filesystem.FakeFilesystem,
+    monkeypatch: pytest.MonkeyPatch,
+    mocker: pytest_mock.MockerFixture,
+    rating: str,
+    expected_priority: int,
+) -> None:
+    """Ensures an injected risk carries the priority of its rating, whatever the rating case."""
+    raw = RISK_MESSAGES_RAW[rating]
+
+    emit_raw_spy = _start_agent_with_asset(
+        fs, monkeypatch, mocker, selector="v3.report.risk", raw=raw
+    )
+
+    emit_raw_spy.assert_called_once_with(
+        selector="v3.report.risk", raw=raw, message_priority=expected_priority
+    )
+    assert len(agent_mock) == 1
+    assert agent_mock[0].selector == "v3.report.risk"
+    assert agent_mock[0].data["rating"] == rating
+
+
+@pytest.mark.parametrize(
+    "rating, expected_log_level",
+    [
+        ("INFO", logging.DEBUG),
+        ("POTENTIALLY", logging.DEBUG),
+        ("HARDENING", logging.DEBUG),
+        ("", logging.WARNING),
+        ("NOT_A_RATING", logging.WARNING),
+    ],
+)
+def testInjectAssetAgent_whenRiskAssetHasNoPriorityRating_riskIsInjectedWithDefaultPriority(
+    agent_mock: list[message.Message],
+    fs: pyfakefs.fake_filesystem.FakeFilesystem,
+    monkeypatch: pytest.MonkeyPatch,
+    mocker: pytest_mock.MockerFixture,
+    caplog: pytest.LogCaptureFixture,
+    rating: str,
+    expected_log_level: int,
+) -> None:
+    """Ensures a risk rated outside the priority mapping is injected with the default priority, warning only on invalid ratings."""
+    caplog.set_level(logging.DEBUG, logger=agent_module.logger.name)
+    raw = RISK_MESSAGES_RAW[rating]
+
+    emit_raw_spy = _start_agent_with_asset(
+        fs, monkeypatch, mocker, selector="v3.report.risk", raw=raw
+    )
+
+    emit_raw_spy.assert_called_once_with(
+        selector="v3.report.risk",
+        raw=raw,
+        message_priority=agent_module.DEFAULT_RISK_PRIORITY,
+    )
+    assert len(agent_mock) == 1
+    rating_records = [
+        record for record in caplog.records if "rating" in record.getMessage()
+    ]
+    assert len(rating_records) == 1
+    assert rating_records[0].levelno == expected_log_level
+
+
+def testInjectAssetAgent_whenAssetIsNotARisk_assetIsInjectedWithoutPriority(
+    agent_mock: list[message.Message],
+    fs: pyfakefs.fake_filesystem.FakeFilesystem,
+    monkeypatch: pytest.MonkeyPatch,
+    mocker: pytest_mock.MockerFixture,
+) -> None:
+    """Ensures assets other than risks keep being injected without a priority."""
+    emit_raw_spy = _start_agent_with_asset(
+        fs,
+        monkeypatch,
+        mocker,
+        selector="v3.asset.file.android.apk",
+        raw=APK_MESSAGE_RAW,
+    )
+
+    emit_raw_spy.assert_called_once_with(
+        selector="v3.asset.file.android.apk",
+        raw=APK_MESSAGE_RAW,
+        message_priority=None,
+    )
+    assert len(agent_mock) == 1
+
+
+def testInjectAssetAgent_whenRiskAssetCannotBeDecoded_riskIsInjectedWithDefaultPriority(
+    agent_mock: list[message.Message],
+    fs: pyfakefs.fake_filesystem.FakeFilesystem,
+    monkeypatch: pytest.MonkeyPatch,
+    mocker: pytest_mock.MockerFixture,
+) -> None:
+    """Ensures an undecodable risk asset is still sent to the bus, with the default priority."""
+    # Not a valid protobuf: a field header announcing a length-delimited field longer than the payload.
+    undecodable_raw = b"\x0a\xff\xff\xff\x0f"
+    # `agent_mock` decodes every message it records, which fails on these bytes by design: record the MQ boundary
+    # instead, so the real `emit_raw` still runs.
+    mq_send_message_mock = mocker.patch(
+        "ostorlab.agent.mixins.agent_mq_mixin.AgentMQMixin.mq_send_message",
+        return_value=None,
+    )
+
+    emit_raw_spy = _start_agent_with_asset(
+        fs, monkeypatch, mocker, selector="v3.report.risk", raw=undecodable_raw
+    )
+
+    emit_raw_spy.assert_called_once_with(
+        selector="v3.report.risk",
+        raw=undecodable_raw,
+        message_priority=agent_module.DEFAULT_RISK_PRIORITY,
+    )
+    mq_send_message_mock.assert_called_once()
+    key = mq_send_message_mock.call_args.args[0]
+    assert key.startswith("v3.report.risk.")
+    assert (
+        mq_send_message_mock.call_args.kwargs["message_priority"]
+        == agent_module.DEFAULT_RISK_PRIORITY
+    )
     assert len(agent_mock) == 0

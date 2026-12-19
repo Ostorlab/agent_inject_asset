@@ -5,6 +5,7 @@ import logging
 import pathlib
 import urllib.parse
 
+from google.protobuf import message as protobuf_message
 from ostorlab.agent import agent
 from ostorlab.agent.message import message as agent_message
 from rich import logging as rich_logging
@@ -18,11 +19,28 @@ RAW_PATTERN = "asset.binproto_"
 SELECTOR_PATTERN = "/asset/selector.txt_"
 REPOSITORY_SELECTOR = "v3.asset.repository"
 REPOSITORY_ARCHIVE_SELECTOR = "v3.asset.file.repository_archive"
+RISK_SELECTOR = "v3.report.risk"
 SHARED_VOLUME_DIR = "/code"
 
 # Before Ostorlab version 0.3.1 (including).
 ASSET_RAW_PATH = "/tmp/asset.binproto"
 ASSET_SELECTOR_PATH = "/tmp/asset_selector.txt"
+
+# RabbitMQ priority of an injected risk, by rating: the priorities the threat intelligence agent uses for the risks it
+# emits, so injected risks (for example a deep scan rerun) are consumed critical first, like the risks of a first run.
+# Any other rating gets DEFAULT_RISK_PRIORITY, below low.
+RISK_RATING_PRIORITY: dict[str, int] = {
+    "CRITICAL": 4,
+    "HIGH": 3,
+    "MEDIUM": 2,
+    "LOW": 1,
+}
+# Valid risk ratings that carry no priority: they get DEFAULT_RISK_PRIORITY without a warning.
+RISK_RATINGS_WITHOUT_PRIORITY: frozenset[str] = frozenset(
+    {"POTENTIALLY", "HARDENING", "SECURE", "IMPORTANT", "INFO"}
+)
+# The priority RabbitMQ applies to a message sent without one.
+DEFAULT_RISK_PRIORITY = 0
 
 logging.basicConfig(
     format="%(message)s",
@@ -92,8 +110,12 @@ class AgentInjectAsset(agent.Agent):
                 logger.error("skipping repository archive asset: %s", e)
                 return
 
+        message_priority: int | None = None
+        if selector == RISK_SELECTOR:
+            message_priority = _risk_message_priority(asset)
+
         logger.info("injecting asset of size %d to selector %s", len(asset), selector)
-        self.emit_raw(selector=selector, raw=asset)
+        self.emit_raw(selector=selector, raw=asset, message_priority=message_priority)
 
     def _authenticate_if_needed(
         self, ref: base.RepositoryCheckoutRequest, cloner: base.RepositoryCloner
@@ -179,6 +201,38 @@ class AgentInjectAsset(agent.Agent):
             )
 
         logger.info("extracted repository archive into %s", SHARED_VOLUME_DIR)
+
+
+def _risk_message_priority(asset: bytes) -> int:
+    """Return the RabbitMQ priority of a raw risk message from its rating.
+
+    A risk that cannot be decoded or carries a rating without priority keeps the default priority, so the risk is still
+    injected, as it was before priorities were set.
+    """
+    try:
+        risk_message = agent_message.Message.from_raw(RISK_SELECTOR, asset)
+    except protobuf_message.DecodeError:
+        logger.warning(
+            "could not decode the risk asset, injecting it with the default priority"
+        )
+        return DEFAULT_RISK_PRIORITY
+
+    rating = str(risk_message.data.get("rating", ""))
+    normalized_rating = rating.strip().upper()
+    priority = RISK_RATING_PRIORITY.get(normalized_rating)
+    if priority is not None:
+        return priority
+    if normalized_rating in RISK_RATINGS_WITHOUT_PRIORITY:
+        logger.debug(
+            "risk rating %r carries no priority, injecting the risk with the default priority",
+            rating,
+        )
+    else:
+        logger.warning(
+            "unknown risk rating %r, injecting the risk with the default priority",
+            rating,
+        )
+    return DEFAULT_RISK_PRIORITY
 
 
 if __name__ == "__main__":
