@@ -1,5 +1,6 @@
 """Unittests for inject asset agent."""
 
+import logging
 import pathlib
 import unittest.mock
 
@@ -595,7 +596,9 @@ RISK_MESSAGES_RAW: dict[str, bytes] = {
         "low",
         "INFO",
         "POTENTIALLY",
+        "HARDENING",
         "",
+        "NOT_A_RATING",
     ]
 }
 
@@ -660,15 +663,27 @@ def testInjectAssetAgent_whenRiskAssetHasKnownRating_riskIsInjectedWithRatingPri
     assert agent_mock[0].data["rating"] == rating
 
 
-@pytest.mark.parametrize("rating", ["INFO", "POTENTIALLY", ""])
-def testInjectAssetAgent_whenRiskAssetHasUnknownRating_riskIsInjectedWithDefaultPriority(
+@pytest.mark.parametrize(
+    "rating, expected_log_level",
+    [
+        ("INFO", logging.DEBUG),
+        ("POTENTIALLY", logging.DEBUG),
+        ("HARDENING", logging.DEBUG),
+        ("", logging.WARNING),
+        ("NOT_A_RATING", logging.WARNING),
+    ],
+)
+def testInjectAssetAgent_whenRiskAssetHasNoPriorityRating_riskIsInjectedWithDefaultPriority(
     agent_mock: list[message.Message],
     fs: pyfakefs.fake_filesystem.FakeFilesystem,
     monkeypatch: pytest.MonkeyPatch,
     mocker: pytest_mock.MockerFixture,
+    caplog: pytest.LogCaptureFixture,
     rating: str,
+    expected_log_level: int,
 ) -> None:
-    """Ensures a risk with a rating outside the priority mapping is still injected, with the default priority."""
+    """Ensures a risk rated outside the priority mapping is injected with the default priority, warning only on invalid ratings."""
+    caplog.set_level(logging.DEBUG, logger=agent_module.logger.name)
     raw = RISK_MESSAGES_RAW[rating]
 
     emit_raw_spy = _start_agent_with_asset(
@@ -681,6 +696,11 @@ def testInjectAssetAgent_whenRiskAssetHasUnknownRating_riskIsInjectedWithDefault
         message_priority=agent_module.DEFAULT_RISK_PRIORITY,
     )
     assert len(agent_mock) == 1
+    rating_records = [
+        record for record in caplog.records if "rating" in record.getMessage()
+    ]
+    assert len(rating_records) == 1
+    assert rating_records[0].levelno == expected_log_level
 
 
 def testInjectAssetAgent_whenAssetIsNotARisk_assetIsInjectedWithoutPriority(
