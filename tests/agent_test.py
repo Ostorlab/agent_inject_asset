@@ -707,39 +707,35 @@ def testInjectAssetAgent_whenAssetIsNotARisk_assetIsInjectedWithoutPriority(
 
 
 def testInjectAssetAgent_whenRiskAssetCannotBeDecoded_riskIsInjectedWithDefaultPriority(
+    agent_mock: list[message.Message],
     fs: pyfakefs.fake_filesystem.FakeFilesystem,
     monkeypatch: pytest.MonkeyPatch,
     mocker: pytest_mock.MockerFixture,
 ) -> None:
-    """Ensures an undecodable risk asset is still injected, with the default priority, instead of failing the injection."""
+    """Ensures an undecodable risk asset is still sent to the bus, with the default priority."""
     # Not a valid protobuf: a field header announcing a length-delimited field longer than the payload.
     undecodable_raw = b"\x0a\xff\xff\xff\x0f"
-    fs.add_real_directory("/home/")
-    fs.add_real_directory("/opt/")
-    _add_real_ostorlab_message_protos(fs, monkeypatch)
-    fs.create_file(file_path="/asset/asset.binproto_1", contents=undecodable_raw)
-    fs.create_file(file_path="/asset/selector.txt_1", contents="v3.report.risk")
-    emit_raw_mock = mocker.patch.object(agent_module.AgentInjectAsset, "emit_raw")
-    mocker.patch(
-        "ostorlab.agent.mixins.agent_healthcheck_mixin.AgentHealthcheckMixin.__init__",
+    # `agent_mock` decodes every message it records, which fails on these bytes by design: record the MQ boundary
+    # instead, so the real `emit_raw` still runs.
+    mq_send_message_mock = mocker.patch(
+        "ostorlab.agent.mixins.agent_mq_mixin.AgentMQMixin.mq_send_message",
         return_value=None,
     )
-    mocker.patch(
-        "ostorlab.agent.mixins.agent_mq_mixin.AgentMQMixin.__init__",
-        return_value=None,
-    )
-    definition = agent_definitions.AgentDefinition(
-        name="start_test_agent", out_selectors=["v3.report.risk"]
-    )
-    settings = runtime_definitions.AgentSettings(
-        key="agent/ostorlab/agent_inject_asset"
-    )
-    test_agent = agent_module.AgentInjectAsset(definition, settings)
 
-    test_agent.start()
+    emit_raw_spy = _start_agent_with_asset(
+        fs, monkeypatch, mocker, selector="v3.report.risk", raw=undecodable_raw
+    )
 
-    emit_raw_mock.assert_called_once_with(
+    emit_raw_spy.assert_called_once_with(
         selector="v3.report.risk",
         raw=undecodable_raw,
         message_priority=agent_module.DEFAULT_RISK_PRIORITY,
     )
+    mq_send_message_mock.assert_called_once()
+    key = mq_send_message_mock.call_args.args[0]
+    assert key.startswith("v3.report.risk.")
+    assert (
+        mq_send_message_mock.call_args.kwargs["message_priority"]
+        == agent_module.DEFAULT_RISK_PRIORITY
+    )
+    assert len(agent_mock) == 0
