@@ -147,7 +147,7 @@ def testInjectAssetAgent_whenLegacyAssetInjection_rawAssetIsInjected(
     )
 
     test_agent = agent_module.AgentInjectAsset(definition, settings)
-    test_agent.run()
+    test_agent.start()
     assert len(agent_mock) == 1
     assert agent_mock[0].selector == "v3.asset.file.android.apk"
     assert agent_mock[0].raw == APK_MESSAGE_RAW
